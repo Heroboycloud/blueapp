@@ -1,0 +1,5 @@
+dist/
+bluecmd
+bluecmd.exe
+bluecmd-*
+*.test

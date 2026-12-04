@@ -1,0 +1,109 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  NTFY_URL: https://ntfy.sh/az_alerts
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+jobs:
+  start:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify build started
+        run: |
+          curl -s -H "Title: blueapp build started" -H "Tags: hammer_and_wrench" \
+            -H "Click: $RUN_URL" \
+            -d "Build started for ${{ github.ref_name }} (${GITHUB_SHA::7}) by ${{ github.actor }}" \
+            "$NTFY_URL" || true
+
+  build:
+    needs: start
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: windows, goarch: amd64, name: bluecmd-windows-amd64.exe }
+          - { goos: linux,   goarch: amd64, name: bluecmd-linux-amd64 }   # WSL / Linux
+          - { goos: linux,   goarch: arm64, name: bluecmd-linux-arm64 }   # Termux (most phones)
+          - { goos: linux,   goarch: arm,   name: bluecmd-linux-arm }     # Termux (32-bit phones)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+      - name: Resolve dependencies
+        run: |
+          go mod tidy
+          go vet ./...
+      - name: Build ${{ matrix.name }}
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: "7"
+        run: go build -trimpath -ldflags "-s -w" -o "dist/${{ matrix.name }}" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/${{ matrix.name }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          chmod +x bluecmd-linux-* || true
+          sha256sum * > SHA256SUMS.txt
+          ls -la
+      - name: Pick tag
+        id: tag
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=v1.0.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish release
+        id: rel
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: Blue Commander ${{ steps.tag.outputs.name }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: dist/*
+      - name: Notify release ready
+        run: |
+          curl -s -H "Title: blueapp release ready" -H "Tags: rocket,white_check_mark" \
+            -H "Click: ${{ steps.rel.outputs.url }}" \
+            -d "Release ${{ steps.tag.outputs.name }} is live (Windows, WSL/Linux, Termux): ${{ steps.rel.outputs.url }}" \
+            "$NTFY_URL" || true
+
+  notify-failure:
+    needs: [start, build, release]
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify failure
+        run: |
+          curl -s -H "Title: blueapp build FAILED" -H "Priority: high" -H "Tags: x,warning" \
+            -H "Click: $RUN_URL" \
+            -d "Build failed for ${{ github.ref_name }}. Logs: $RUN_URL" \
+            "$NTFY_URL" || true
